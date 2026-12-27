@@ -2,15 +2,174 @@ import React, { useState, useEffect } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import { Search, Truck, MapPin, Phone, ChevronRight, Info, RefreshCw, Key, ShieldCheck } from 'lucide-react';
 
+function normalizeSocrataCarrier(item) {
+  const dot = String(item.dot_number || item.usdot_number || '').replace(/\D/g, '').replace(/^0+/, '');
+  return {
+    usdot_number: parseInt(dot || '0', 10),
+    legal_name: item.legal_name || item.dba_name || 'UNKNOWN CARRIER',
+    dba_name: item.dba_name || null,
+    mc_mx_number:
+      item.mc_mx_ff_number ||
+      item.mc_mx_number ||
+      (item.docket_number ? (String(item.docket_number).match(/^(MC|MX|FF)/i) ? item.docket_number : `MC-${item.docket_number}`) : null),
+    phy_street: item.phy_street || '',
+    phy_city: item.phy_city || '',
+    phy_state: item.phy_state || '',
+    phy_zip: item.phy_zip || '',
+    telephone: item.phone || item.telephone || item.cell_phone || null,
+    email: item.email_address || item.email || null,
+    power_units: parseInt(item.power_units || item.nbr_power_unit || 0, 10),
+    drivers: parseInt(item.total_drivers || item.driver_total || 0, 10),
+    carrier_operation: item.carrier_operation || 'Interstate',
+    safety_rating: item.safety_rating || 'None / Not Rated',
+    status: item.status_code === 'A' ? 'ACTIVE' : 'INACTIVE',
+  };
+}
+
+function buildDocketVariants(raw) {
+  const clean = String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const prefixMatch = clean.match(/^(MC|MX|FF)/);
+  const prefix = prefixMatch ? prefixMatch[1] : 'MC';
+  const digits = clean.replace(/^(MC|MX|FF)/, '').replace(/^0+/, '') || '0';
+  return [...new Set([
+    `${prefix}${digits}`,
+    `${prefix}-${digits}`,
+    `${prefix}${digits.padStart(6, '0')}`,
+    `${prefix}${digits.padStart(7, '0')}`,
+    `${prefix}${digits.padStart(8, '0')}`,
+    digits,
+    digits.padStart(7, '0'),
+    digits.padStart(8, '0'),
+  ])];
+}
+
+async function fetchDirectFromSocrata(cleanQ) {
+  const upperQ = cleanQ.toUpperCase();
+  const base = 'https://data.transportation.gov/resource';
+
+  // 1. Email address search
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanQ)) {
+    const url = `${base}/az4n-8mr2.json?$where=${encodeURIComponent(`upper(email_address)='${upperQ}'`)}&$limit=20`;
+    const res = await fetch(url);
+    if (res.ok) {
+      const rows = await res.json();
+      if (Array.isArray(rows) && rows.length > 0) return rows.map(normalizeSocrataCarrier);
+    }
+    return [];
+  }
+
+  // 2. 17-character VIN search (SMS + MCMIS -> Census)
+  if (/^[A-HJ-NPR-Z0-9]{17}$/i.test(upperQ)) {
+    const [smsRes, mcmisRes] = await Promise.all([
+      fetch(`${base}/rbkj-cgst.json?$where=${encodeURIComponent(`upper(vin)='${upperQ}'`)}&$limit=20`).catch(() => null),
+      fetch(`${base}/fx4q-ay7w.json?$where=${encodeURIComponent(`upper(vin)='${upperQ}'`)}&$limit=20`).catch(() => null),
+    ]);
+    const smsRows = smsRes?.ok ? await smsRes.json() : [];
+    const mcmisRows = mcmisRes?.ok ? await mcmisRes.json() : [];
+    const dots = [...new Set(
+      [...(Array.isArray(smsRows) ? smsRows : []), ...(Array.isArray(mcmisRows) ? mcmisRows : [])]
+        .map(r => String(r.dot_number || r.usdot_number || '').replace(/\D/g, '').replace(/^0+/, ''))
+        .filter(Boolean)
+    )];
+    if (dots.length > 0) {
+      const inList = dots.slice(0, 15).map(d => `'${d}'`).join(',');
+      const cRes = await fetch(`${base}/az4n-8mr2.json?$where=${encodeURIComponent(`dot_number in(${inList})`)}&$limit=20`);
+      if (cRes.ok) {
+        const cRows = await cRes.json();
+        return Array.isArray(cRows) ? cRows.map(normalizeSocrataCarrier) : [];
+      }
+    }
+    return [];
+  }
+
+  // 3. Explicit MC / MX / FF docket search
+  if (/^(MC|MX|FF)[-\s]?\d{3,8}$/i.test(cleanQ)) {
+    const variants = buildDocketVariants(cleanQ);
+    const inList = variants.map(v => `'${v}'`).join(',');
+    const [motusRes, legacyRes] = await Promise.all([
+      fetch(`${base}/inys-ebih.json?$where=${encodeURIComponent(`docket_number in(${inList})`)}&$limit=15`).catch(() => null),
+      fetch(`${base}/6eyk-hxee.json?$where=${encodeURIComponent(`docket_number in(${inList})`)}&$limit=15`).catch(() => null),
+    ]);
+    const motusRows = motusRes?.ok ? await motusRes.json() : [];
+    const legacyRows = legacyRes?.ok ? await legacyRes.json() : [];
+    const dots = [...new Set(
+      [...(Array.isArray(motusRows) ? motusRows : []), ...(Array.isArray(legacyRows) ? legacyRows : [])]
+        .map(r => String(r.dot_number || '').replace(/\D/g, '').replace(/^0+/, ''))
+        .filter(Boolean)
+    )];
+    if (dots.length > 0) {
+      const cRes = await fetch(`${base}/az4n-8mr2.json?dot_number=${dots[0]}&$limit=10`);
+      if (cRes.ok) {
+        const cRows = await cRes.json();
+        return Array.isArray(cRows) ? cRows.map(normalizeSocrataCarrier) : [];
+      }
+    }
+    return [];
+  }
+
+  // 4. Bare numeric (try USDOT first, then fallback to MC docket)
+  if (/^\d{3,9}$/.test(cleanQ)) {
+    const dot = cleanQ.replace(/\D/g, '').replace(/^0+/, '');
+    const cRes = await fetch(`${base}/az4n-8mr2.json?dot_number=${dot}&$limit=10`);
+    if (cRes.ok) {
+      const cRows = await cRes.json();
+      if (Array.isArray(cRows) && cRows.length > 0) return cRows.map(normalizeSocrataCarrier);
+    }
+
+    // Fallback: check as MC docket
+    const variants = buildDocketVariants(`MC${dot}`);
+    const inList = variants.map(v => `'${v}'`).join(',');
+    const [motusRes, legacyRes] = await Promise.all([
+      fetch(`${base}/inys-ebih.json?$where=${encodeURIComponent(`docket_number in(${inList})`)}&$limit=10`).catch(() => null),
+      fetch(`${base}/6eyk-hxee.json?$where=${encodeURIComponent(`docket_number in(${inList})`)}&$limit=10`).catch(() => null),
+    ]);
+    const motusRows = motusRes?.ok ? await motusRes.json() : [];
+    const legacyRows = legacyRes?.ok ? await legacyRes.json() : [];
+    const dots = [...new Set(
+      [...(Array.isArray(motusRows) ? motusRows : []), ...(Array.isArray(legacyRows) ? legacyRows : [])]
+        .map(r => String(r.dot_number || '').replace(/\D/g, '').replace(/^0+/, ''))
+        .filter(Boolean)
+    )];
+    if (dots.length > 0) {
+      const mcRes = await fetch(`${base}/az4n-8mr2.json?dot_number=${dots[0]}&$limit=10`);
+      if (mcRes.ok) {
+        const mcRows = await mcRes.json();
+        return Array.isArray(mcRows) ? mcRows.map(normalizeSocrataCarrier) : [];
+      }
+    }
+    return [];
+  }
+
+  // 5. Phone number search
+  if (/^[\d\s()+\-.]{10,}$/.test(cleanQ) && cleanQ.replace(/\D/g, '').length >= 10) {
+    const digits = cleanQ.replace(/\D/g, '').slice(-10);
+    const pRes = await fetch(`${base}/az4n-8mr2.json?$where=${encodeURIComponent(`phone like '%${digits}%' OR cell_phone like '%${digits}%'`)}&$limit=20`);
+    if (pRes.ok) {
+      const pRows = await pRes.json();
+      return Array.isArray(pRows) ? pRows.map(normalizeSocrataCarrier) : [];
+    }
+    return [];
+  }
+
+  // 6. Legal Name / DBA search
+  const esc = upperQ.replace(/'/g, "''");
+  const nRes = await fetch(`${base}/az4n-8mr2.json?$where=${encodeURIComponent(`upper(legal_name) like '%${esc}%' OR upper(dba_name) like '%${esc}%'`)}&$limit=20`);
+  if (nRes.ok) {
+    const nRows = await nRes.json();
+    return Array.isArray(nRows) ? nRows.map(normalizeSocrataCarrier) : [];
+  }
+  return [];
+}
+
 export default function Carriers() {
   const [searchParams, setSearchParams] = useSearchParams();
   const queryParam = searchParams.get('q') || '';
-  
+
   const [queryInput, setQueryInput] = useState(queryParam);
   const [activeQuery, setActiveQuery] = useState(queryParam);
   const [stateFilter, setStateFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
-  
+
   const [carriers, setCarriers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [totalCount, setTotalCount] = useState(0);
@@ -35,9 +194,27 @@ export default function Carriers() {
 
       const res = await fetch(`/api/carriers?${params.toString()}`);
       const data = await res.json();
-      setCarriers(data.carriers || []);
-      setTotalCount(data.total || 0);
-      setApiStatus(data.apiStatus || null);
+      let list = data.carriers || [];
+      let statusInfo = data.apiStatus || null;
+
+      // Fallback: if Vercel's shared IP hit 429 / timeout, fetch directly from browser
+      if (list.length === 0 && activeQuery.trim()) {
+        const directRows = await fetchDirectFromSocrata(activeQuery.trim());
+        if (directRows.length > 0) {
+          list = directRows;
+          if (stateFilter) list = list.filter(c => (c.phy_state || '').toUpperCase() === stateFilter.toUpperCase());
+          if (statusFilter) list = list.filter(c => (c.safety_rating || '').toLowerCase().includes(statusFilter.toLowerCase()));
+          statusInfo = {
+            source: 'Direct Browser FMCSA Sync (Bypassed Server 429)',
+            warning: null,
+            hasAppToken: true,
+          };
+        }
+      }
+
+      setCarriers(list);
+      setTotalCount(list.length);
+      setApiStatus(statusInfo);
     } catch (err) {
       console.error('Fetch error:', err);
     } finally {
@@ -69,7 +246,7 @@ export default function Carriers() {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 py-8">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        
+
         {/* Header */}
         <div className="mb-8">
           <h1 className="text-3xl font-extrabold text-white flex items-center gap-3">
@@ -77,21 +254,21 @@ export default function Carriers() {
             FMCSA Carrier Directory & Real-Time Search
           </h1>
           <p className="text-slate-400 text-sm mt-1">
-            Search USDOT Census records by USDOT # (e.g. 2815526 or 365887), MC #, Legal Name, or City.
+            Search USDOT Census records by USDOT #, MC/MX/FF #, Email, 17-digit VIN, Phone, or Legal Name.
           </p>
         </div>
 
         {/* Search & Filters Form */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 mb-8 shadow-xl">
           <form onSubmit={handleSearchSubmit} className="grid grid-cols-1 md:grid-cols-12 gap-4">
-            
+
             <div className="md:col-span-6 relative">
               <Search className="absolute left-3.5 top-3 w-4 h-4 text-slate-400" />
               <input
                 type="text"
                 value={queryInput}
                 onChange={(e) => setQueryInput(e.target.value)}
-                placeholder="Search USDOT # (e.g. 2815526), MC #, Company Name (e.g. SAFEWAY), or City..."
+                placeholder="Search USDOT #, MC #, Email, VIN, Phone, or Company Name..."
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-10 pr-4 py-2 text-sm text-white placeholder-slate-500 focus:ring-2 focus:ring-blue-500 focus:outline-none"
               />
             </div>
